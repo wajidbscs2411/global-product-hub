@@ -34,6 +34,8 @@ function CountryGallery() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let active = true;
+
     async function loadImages() {
       setLoading(true);
       setError("");
@@ -43,6 +45,8 @@ function CountryGallery() {
         .select("id, image_url, sort_order")
         .eq("country", code)
         .order("sort_order", { ascending: true });
+
+      if (!active) return;
 
       if (error) {
         setError(error.message);
@@ -59,7 +63,29 @@ function CountryGallery() {
     } else {
       setLoading(false);
     }
+
+    return () => {
+      active = false;
+    };
   }, [code]);
+
+  useEffect(() => {
+    if (!selectedImage) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSelectedImage(null);
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = "";
+    };
+  }, [selectedImage]);
 
   const showMessage = (text: string) => {
     setMessage(text);
@@ -143,14 +169,14 @@ function CountryGallery() {
 
           <h1 className="mt-6 text-3xl font-black tracking-tight sm:text-5xl">
             {country.name}
-            <span className="block mt-2 bg-gradient-to-r from-orange-300 to-amber-500 bg-clip-text text-transparent">
+            <span className="mt-2 block bg-gradient-to-r from-orange-300 to-amber-500 bg-clip-text text-transparent">
               Product Collection
             </span>
           </h1>
 
           <p className="mx-auto mt-5 max-w-xl text-sm leading-7 text-gray-400 sm:text-base">
-            Explore our latest product images and discover inspiration
-            from {country.name}.
+            Explore our latest product images and discover inspiration from{" "}
+            {country.name}.
           </p>
 
           {!loading && !error && (
@@ -167,11 +193,11 @@ function CountryGallery() {
       </section>
 
       {/* GALLERY */}
-      <section className="relative border-t border-white/[0.06] bg-white/[0.015] px-5 py-16 sm:py-20">
+      <section className="relative border-t border-white/[0.06] bg-white/[0.015] px-3 py-12 sm:px-5 sm:py-20">
         <div className="pointer-events-none absolute right-0 top-20 h-72 w-72 rounded-full bg-orange-500/[0.06] blur-[100px]" />
 
         <div className="relative mx-auto max-w-7xl">
-          <div className="mb-10 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+          <div className="mb-8 flex flex-col justify-between gap-3 sm:flex-row sm:items-end sm:mb-10">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.2em] text-orange-400">
                 Discover Collection
@@ -180,6 +206,7 @@ function CountryGallery() {
                 Latest Products
               </h2>
             </div>
+
             {!loading && !error && (
               <p className="text-sm text-gray-500">
                 Showing {images.length} images
@@ -213,46 +240,58 @@ function CountryGallery() {
           )}
 
           {!loading && !error && images.length > 0 && (
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div
+              className="grid w-full gap-3 sm:gap-5 lg:grid-cols-3 xl:grid-cols-4"
+              style={{
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+              }}
+            >
               {images.map((image, index) => (
                 <div
                   key={image.id}
-                  className="group overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-br from-white/[0.09] to-white/[0.025] shadow-xl shadow-black/10 backdrop-blur-xl transition duration-300 hover:-translate-y-2 hover:border-orange-400/40 hover:shadow-orange-500/10"
+                  className="group min-w-0 overflow-hidden rounded-xl border border-white/10 bg-gradient-to-br from-white/[0.09] to-white/[0.025] shadow-xl shadow-black/10 backdrop-blur-xl transition duration-300 hover:border-orange-400/40 sm:rounded-2xl sm:hover:-translate-y-2"
                 >
                   <button
+                    type="button"
                     onClick={() => setSelectedImage(image.image_url)}
-                    className="relative block w-full overflow-hidden bg-white/[0.04]"
+                    className="relative block aspect-square w-full cursor-zoom-in overflow-hidden bg-white/[0.04] focus:outline-none focus:ring-2 focus:ring-orange-400"
                     title="Preview image"
+                    aria-label={`View product ${index + 1}`}
                   >
                     <img
                       src={image.image_url}
-                      alt="Product"
+                      alt={`Product ${index + 1}`}
                       loading="lazy"
-                      className="h-64 w-full object-cover transition duration-500 group-hover:scale-105"
+                      className="h-full w-full object-cover transition duration-500 group-hover:scale-105"
                     />
-                    <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-sm font-bold text-white opacity-0 backdrop-blur-0 transition group-hover:bg-black/30 group-hover:opacity-100 group-hover:backdrop-blur-[2px]">
+
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/30 text-xs font-bold text-white opacity-100 transition sm:bg-black/0 sm:text-sm sm:opacity-0 sm:group-hover:bg-black/30 sm:group-hover:opacity-100">
                       View Preview ↗
                     </span>
                   </button>
 
-                  <div className="flex items-center justify-between gap-3 p-4">
-                    <span className="text-sm font-semibold text-gray-300">
+                  <div className="flex min-w-0 items-center justify-between gap-1.5 p-2 sm:gap-3 sm:p-4">
+                    <span className="truncate text-xs font-semibold text-gray-300 sm:text-sm">
                       Product {index + 1}
                     </span>
 
-                    <div className="flex gap-2">
+                    <div className="flex shrink-0 gap-1 sm:gap-2">
                       <button
+                        type="button"
                         onClick={() => copyLink(image.image_url)}
                         title="Copy image link"
-                        className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/[0.07] text-lg transition hover:border-orange-400/40 hover:bg-orange-500"
+                        aria-label="Copy image link"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.07] text-sm transition hover:border-orange-400/40 hover:bg-orange-500 sm:h-10 sm:w-10 sm:text-lg"
                       >
                         🔗
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => downloadImage(image.image_url, index)}
                         title="Download image"
-                        className="flex h-10 w-10 items-center justify-center rounded-xl border border-orange-400/20 bg-orange-500 text-lg text-white transition hover:bg-orange-400"
+                        aria-label="Download image"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-orange-400/20 bg-orange-500 text-base text-white transition hover:bg-orange-400 sm:h-10 sm:w-10 sm:text-lg"
                       >
                         ↓
                       </button>
@@ -268,38 +307,49 @@ function CountryGallery() {
       {/* IMAGE PREVIEW */}
       {selectedImage && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-xl sm:p-6"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/90 p-3 backdrop-blur-xl sm:p-6"
           onClick={() => setSelectedImage(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Product image preview"
         >
-          <div
-            className="relative w-full max-w-5xl rounded-3xl border border-white/15 bg-[#101b2d]/90 p-3 shadow-2xl backdrop-blur-2xl sm:p-6"
-            onClick={(e) => e.stopPropagation()}
+          <button
+            type="button"
+            onClick={() => setSelectedImage(null)}
+            className="absolute right-4 top-4 z-[102] flex h-11 w-11 items-center justify-center rounded-full border border-white/20 bg-orange-500 text-3xl font-bold text-white shadow-xl"
+            aria-label="Close preview"
           >
-            <button
-              onClick={() => setSelectedImage(null)}
-              className="absolute -right-2 -top-3 z-10 flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-orange-500 text-2xl font-bold text-white shadow-xl transition hover:bg-orange-400"
-              aria-label="Close preview"
-            >
-              ×
-            </button>
+            ×
+          </button>
 
+          <div
+            className="relative flex max-h-[92dvh] w-full max-w-5xl flex-col items-center overflow-y-auto rounded-2xl border border-white/15 bg-[#101b2d] p-3 shadow-2xl sm:p-6"
+            onClick={(event) => event.stopPropagation()}
+          >
             <img
               src={selectedImage}
               alt="Product preview"
-              className="max-h-[70vh] w-full rounded-2xl object-contain"
+              className="max-h-[68dvh] w-full rounded-xl object-contain"
             />
 
-            <div className="mt-5 flex flex-wrap justify-center gap-3">
+            <div className="mt-4 flex w-full flex-wrap justify-center gap-3">
               <button
+                type="button"
                 onClick={() => copyLink(selectedImage)}
-                className="rounded-xl border border-white/15 bg-white/[0.08] px-6 py-3 font-bold text-white transition hover:border-orange-400/40 hover:bg-white/[0.13]"
+                className="rounded-xl border border-white/15 bg-white/[0.08] px-5 py-3 text-sm font-bold text-white transition hover:bg-white/[0.15]"
               >
                 🔗 Copy Image Link
               </button>
 
               <button
-                onClick={() => downloadImage(selectedImage, 0)}
-                className="rounded-xl bg-orange-500 px-6 py-3 font-bold text-white shadow-lg shadow-orange-500/20 transition hover:bg-orange-400"
+                type="button"
+                onClick={() =>
+                  downloadImage(
+                    selectedImage,
+                    images.findIndex((item) => item.image_url === selectedImage)
+                  )
+                }
+                className="rounded-xl bg-orange-500 px-5 py-3 text-sm font-bold text-white transition hover:bg-orange-400"
               >
                 Download Image ↓
               </button>
@@ -310,7 +360,7 @@ function CountryGallery() {
 
       {/* NOTIFICATION */}
       {message && (
-        <div className="fixed bottom-6 left-1/2 z-[60] -translate-x-1/2 rounded-xl border border-orange-400/30 bg-[#101b2d]/95 px-6 py-4 text-center text-sm font-bold text-white shadow-2xl backdrop-blur-2xl">
+        <div className="fixed bottom-5 left-1/2 z-[120] w-max max-w-[90%] -translate-x-1/2 rounded-xl border border-orange-400/30 bg-[#101b2d] px-5 py-3 text-center text-sm font-bold text-white shadow-2xl">
           {message}
         </div>
       )}
@@ -326,7 +376,7 @@ function CountryGallery() {
         </p>
 
         <p className="mt-5 text-sm font-semibold text-orange-400">
-          Founded & Developed by Wajid
+          Founded &amp; Developed by Wajid
         </p>
       </footer>
     </main>
