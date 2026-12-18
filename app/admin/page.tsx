@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/app/lib/supabase";
 
 const ADMIN_UID = "c7a016b1-7d2f-4884-ab3d-f8850d6701a4";
+const BATCH_SIZE = 10;
 
 const countries = [
   { code: "usa", name: "🇺🇸 United States" },
@@ -23,7 +24,24 @@ type ProductImage = {
   image_url: string;
   storage_path: string;
   sort_order: number;
+  file_hash?: string | null;
 };
+
+type DuplicateGroup = {
+  hash: string;
+  image: ProductImage;
+  count: number;
+};
+
+// Generate SHA-256 hash from the actual image file.
+async function getFileHash(file: Blob): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
 
 export default function AdminPage() {
   const router = useRouter();
@@ -34,6 +52,9 @@ export default function AdminPage() {
   const [uploading, setUploading] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [checkingDuplicates, setCheckingDuplicates] = useState(false);
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
+  const [duplicateChecked, setDuplicateChecked] = useState(false);
 
   useEffect(() => {
     async function checkAdmin() {
@@ -59,6 +80,8 @@ export default function AdminPage() {
 
   async function loadImages() {
     setError("");
+    setDuplicateGroups([]);
+    setDuplicateChecked(false);
 
     const { data, error } = await supabase
       .from("products")
@@ -75,7 +98,140 @@ export default function AdminPage() {
     setImages((data || []) as ProductImage[]);
   }
 
-  // NEW FEATURE: Upload new images at the top
+  // Optimized duplicate scanner:
+  // Uses saved hashes first and downloads only images without a hash.
+  // Processes a maximum of 10 images at a time.
+  async function checkDuplicateImages() {
+    if (images.length === 0) {
+      setDuplicateGroups([]);
+      setDuplicateChecked(true);
+      setMessage("There are no images in this country to check.");
+      return;
+    }
+
+    setCheckingDuplicates(true);
+    setMessage("");
+    setError("");
+    setDuplicateGroups([]);
+    setDuplicateChecked(false);
+
+    try {
+      const hashMap = new Map<
+        string,
+        { image: ProductImage; count: number }
+      >();
+
+      let processed = 0;
+
+      for (let i = 0; i < images.length; i += BATCH_SIZE) {
+        const batch = images.slice(i, i + BATCH_SIZE);
+
+        const results = await Promise.all(
+          batch.map(async (image) => {
+            // Already saved in database: no download needed.
+            if (image.file_hash) {
+              return {
+                image,
+                hash: image.file_hash,
+              };
+            }
+
+            // Old image: download and calculate its hash once.
+            const { data: fileBlob, error: downloadError } =
+              await supabase.storage
+                .from("product-images")
+                .download(image.storage_path);
+
+            if (downloadError || !fileBlob) {
+              throw new Error(
+                `Could not read image #${image.id}: ${
+                  downloadError?.message || "File not found"
+                }`
+              );
+            }
+
+            const hash = await getFileHash(fileBlob);
+
+            // Save the calculated hash for future checks.
+            const { error: updateError } = await supabase
+              .from("products")
+              .update({ file_hash: hash })
+              .eq("id", image.id);
+
+            if (updateError) {
+              throw new Error(
+                `Could not save hash for image #${image.id}: ${updateError.message}`
+              );
+            }
+
+            return {
+              image: { ...image, file_hash: hash },
+              hash,
+            };
+          })
+        );
+
+        // Add this batch to the duplicate map.
+        for (const result of results) {
+          const existing = hashMap.get(result.hash);
+
+          if (existing) {
+            existing.count += 1;
+          } else {
+            hashMap.set(result.hash, {
+              image: result.image,
+              count: 1,
+            });
+          }
+        }
+
+        processed += batch.length;
+      }
+
+      const duplicates = Array.from(hashMap.entries())
+        .filter(([, value]) => value.count > 1)
+        .map(([hash, value]) => ({
+          hash,
+          image: value.image,
+          count: value.count,
+        }))
+        .sort((a, b) => b.count - a.count);
+
+      setDuplicateGroups(duplicates);
+      setDuplicateChecked(true);
+
+      // Update local image state with the saved hashes.
+      setImages((previous) =>
+        previous.map((image) => {
+          const updated = hashMap.get(image.file_hash || "");
+          if (updated && updated.image.id === image.id) {
+            return updated.image;
+          }
+          return image;
+        })
+      );
+
+      if (duplicates.length === 0) {
+        setMessage(
+          `Check complete: no exact duplicate images found among ${processed} images.`
+        );
+      } else {
+        setMessage(
+          `Check complete: ${duplicates.length} duplicated image group(s) found among ${processed} images.`
+        );
+      }
+    } catch (duplicateException) {
+      setError(
+        duplicateException instanceof Error
+          ? duplicateException.message
+          : "An unexpected error occurred while checking duplicates."
+      );
+    } finally {
+      setCheckingDuplicates(false);
+    }
+  }
+
+  // Upload new images at the top and save their hashes.
   async function uploadImages(files: FileList | null) {
     if (!files || files.length === 0) return;
 
@@ -93,7 +249,6 @@ export default function AdminPage() {
     setError("");
 
     try {
-      // Get the current first image's sort order
       const { data: firstImage, error: orderError } = await supabase
         .from("products")
         .select("sort_order")
@@ -107,7 +262,6 @@ export default function AdminPage() {
         return;
       }
 
-      // Assign smaller sort orders to new images
       const startingSortOrder =
         (firstImage?.sort_order ?? 0) - selected.length;
 
@@ -117,6 +271,9 @@ export default function AdminPage() {
       for (const file of selected) {
         const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, "-");
         const path = `${country}/${crypto.randomUUID()}-${safeName}`;
+
+        // Calculate hash before uploading.
+        const fileHash = await getFileHash(file);
 
         const { error: uploadError } = await supabase.storage
           .from("product-images")
@@ -138,6 +295,7 @@ export default function AdminPage() {
             image_url: publicData.publicUrl,
             storage_path: path,
             sort_order: startingSortOrder + successCount,
+            file_hash: fileHash,
           });
 
         if (insertError) {
@@ -262,11 +420,9 @@ export default function AdminPage() {
 
   return (
     <main className="min-h-screen overflow-hidden bg-[#080f1d] text-white">
-      {/* BACKGROUND GLOW */}
       <div className="pointer-events-none fixed -right-40 top-20 h-96 w-96 rounded-full bg-orange-500/10 blur-[120px]" />
       <div className="pointer-events-none fixed -left-40 bottom-0 h-96 w-96 rounded-full bg-blue-500/10 blur-[120px]" />
 
-      {/* HEADER */}
       <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0b1424]/80 px-4 py-4 shadow-2xl backdrop-blur-2xl sm:px-6">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-3">
           <div>
@@ -298,7 +454,6 @@ export default function AdminPage() {
       </header>
 
       <div className="relative mx-auto max-w-7xl px-4 py-8 sm:px-6 sm:py-12">
-        {/* PAGE INTRO */}
         <section className="mb-9">
           <div className="inline-flex items-center gap-2 rounded-full border border-orange-400/20 bg-orange-500/10 px-4 py-2 text-xs font-bold uppercase tracking-[0.16em] text-orange-300">
             <span className="h-2 w-2 rounded-full bg-green-400" />
@@ -314,7 +469,6 @@ export default function AdminPage() {
           </p>
         </section>
 
-        {/* STATISTICS */}
         <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="group rounded-2xl border border-white/10 bg-gradient-to-br from-white/[0.09] to-white/[0.025] p-6 shadow-xl backdrop-blur-2xl transition hover:-translate-y-1 hover:border-orange-400/30">
             <div className="flex items-center justify-between">
@@ -360,7 +514,6 @@ export default function AdminPage() {
           </div>
         </section>
 
-        {/* COUNTRY SELECTOR */}
         <section className="mb-7 rounded-2xl border border-white/10 bg-gradient-to-br from-white/[0.08] to-white/[0.025] p-6 shadow-xl backdrop-blur-2xl sm:p-8">
           <div className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-orange-400/20 bg-orange-500/10 text-xl">
@@ -385,6 +538,80 @@ export default function AdminPage() {
               </option>
             ))}
           </select>
+        </section>
+
+        {/* DUPLICATE IMAGE CHECK */}
+        <section className="mb-7 rounded-2xl border border-white/10 bg-gradient-to-br from-white/[0.08] to-white/[0.025] p-6 shadow-xl backdrop-blur-2xl sm:p-8">
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.18em] text-orange-400">
+                Image Audit
+              </p>
+              <h3 className="mt-2 text-xl font-black">
+                Check Duplicate Pictures
+              </h3>
+              <p className="mt-2 text-sm text-gray-400">
+                Find identical image files in {selectedCountry}, even when their filenames are different.
+                This check does not block or delete uploads.
+              </p>
+            </div>
+
+            <button
+              onClick={checkDuplicateImages}
+              disabled={checkingDuplicates || images.length === 0}
+              className="shrink-0 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 px-6 py-3 text-sm font-bold text-white shadow-lg shadow-orange-500/20 transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {checkingDuplicates ? "Checking pictures..." : "🔎 Check Duplicates"}
+            </button>
+          </div>
+
+          {checkingDuplicates && (
+            <p className="mt-4 text-sm text-orange-300">
+              Checking {images.length} saved images in batches of {BATCH_SIZE}. Please wait...
+            </p>
+          )}
+
+          {duplicateChecked && !checkingDuplicates && (
+            <div className="mt-5 rounded-xl border border-white/10 bg-white/[0.04] p-4">
+              <p className="text-sm font-bold text-gray-200">
+                {duplicateGroups.length > 0
+                  ? `${duplicateGroups.length} duplicate image group(s) found`
+                  : "No exact duplicate images found"}
+              </p>
+              {duplicateGroups.length > 0 && (
+                <p className="mt-1 text-xs text-gray-400">
+                  Total repeated uploads across these groups:{" "}
+                  {duplicateGroups.reduce((total, group) => total + group.count, 0)}
+                </p>
+              )}
+            </div>
+          )}
+
+          {duplicateGroups.length > 0 && (
+            <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {duplicateGroups.map((group) => (
+                <div
+                  key={group.hash}
+                  className="overflow-hidden rounded-xl border border-orange-400/20 bg-white/[0.04]"
+                >
+                  <img
+                    src={group.image.image_url}
+                    alt="Repeated product image"
+                    className="h-48 w-full bg-white object-contain"
+                    loading="lazy"
+                  />
+                  <div className="p-4">
+                    <p className="text-sm font-bold text-gray-200">
+                      Same picture uploaded {group.count} times
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      Exact file-content match · {selectedCountry}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* UPLOAD SECTION */}
@@ -540,7 +767,6 @@ export default function AdminPage() {
           )}
         </section>
 
-        {/* FOOTER */}
         <footer className="mt-10 border-t border-white/10 py-8 text-center">
           <p className="text-sm font-semibold text-orange-400">
             Founded & Developed by Wajid
