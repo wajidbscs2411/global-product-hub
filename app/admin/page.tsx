@@ -30,10 +30,10 @@ type ProductImage = {
 type DuplicateGroup = {
   hash: string;
   image: ProductImage;
+  duplicates: ProductImage[];
   count: number;
 };
 
-// Generate SHA-256 hash from the actual image file.
 async function getFileHash(file: Blob): Promise<string> {
   const buffer = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buffer);
@@ -55,6 +55,7 @@ export default function AdminPage() {
   const [checkingDuplicates, setCheckingDuplicates] = useState(false);
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
   const [duplicateChecked, setDuplicateChecked] = useState(false);
+  const [deletingDuplicates, setDeletingDuplicates] = useState<string | null>(null);
 
   useEffect(() => {
     async function checkAdmin() {
@@ -98,9 +99,6 @@ export default function AdminPage() {
     setImages((data || []) as ProductImage[]);
   }
 
-  // Optimized duplicate scanner:
-  // Uses saved hashes first and downloads only images without a hash.
-  // Processes a maximum of 10 images at a time.
   async function checkDuplicateImages() {
     if (images.length === 0) {
       setDuplicateGroups([]);
@@ -118,9 +116,10 @@ export default function AdminPage() {
     try {
       const hashMap = new Map<
         string,
-        { image: ProductImage; count: number }
+        { image: ProductImage; duplicates: ProductImage[] }
       >();
 
+      const updatedHashes = new Map<number, string>();
       let processed = 0;
 
       for (let i = 0; i < images.length; i += BATCH_SIZE) {
@@ -128,7 +127,6 @@ export default function AdminPage() {
 
         const results = await Promise.all(
           batch.map(async (image) => {
-            // Already saved in database: no download needed.
             if (image.file_hash) {
               return {
                 image,
@@ -136,7 +134,6 @@ export default function AdminPage() {
               };
             }
 
-            // Old image: download and calculate its hash once.
             const { data: fileBlob, error: downloadError } =
               await supabase.storage
                 .from("product-images")
@@ -152,7 +149,6 @@ export default function AdminPage() {
 
             const hash = await getFileHash(fileBlob);
 
-            // Save the calculated hash for future checks.
             const { error: updateError } = await supabase
               .from("products")
               .update({ file_hash: hash })
@@ -171,16 +167,17 @@ export default function AdminPage() {
           })
         );
 
-        // Add this batch to the duplicate map.
         for (const result of results) {
+          updatedHashes.set(result.image.id, result.hash);
+
           const existing = hashMap.get(result.hash);
 
           if (existing) {
-            existing.count += 1;
+            existing.duplicates.push(result.image);
           } else {
             hashMap.set(result.hash, {
               image: result.image,
-              count: 1,
+              duplicates: [],
             });
           }
         }
@@ -189,26 +186,24 @@ export default function AdminPage() {
       }
 
       const duplicates = Array.from(hashMap.entries())
-        .filter(([, value]) => value.count > 1)
+        .filter(([, value]) => value.duplicates.length > 0)
         .map(([hash, value]) => ({
           hash,
           image: value.image,
-          count: value.count,
+          duplicates: value.duplicates,
+          count: value.duplicates.length + 1,
         }))
         .sort((a, b) => b.count - a.count);
 
       setDuplicateGroups(duplicates);
       setDuplicateChecked(true);
 
-      // Update local image state with the saved hashes.
       setImages((previous) =>
-        previous.map((image) => {
-          const updated = hashMap.get(image.file_hash || "");
-          if (updated && updated.image.id === image.id) {
-            return updated.image;
-          }
-          return image;
-        })
+        previous.map((image) => ({
+          ...image,
+          file_hash:
+            updatedHashes.get(image.id) ?? image.file_hash ?? null,
+        }))
       );
 
       if (duplicates.length === 0) {
@@ -216,8 +211,13 @@ export default function AdminPage() {
           `Check complete: no exact duplicate images found among ${processed} images.`
         );
       } else {
+        const repeatedCopies = duplicates.reduce(
+          (total, group) => total + group.duplicates.length,
+          0
+        );
+
         setMessage(
-          `Check complete: ${duplicates.length} duplicated image group(s) found among ${processed} images.`
+          `Check complete: ${duplicates.length} duplicate group(s) found. ${repeatedCopies} extra copies can be deleted.`
         );
       }
     } catch (duplicateException) {
@@ -231,7 +231,6 @@ export default function AdminPage() {
     }
   }
 
-  // Upload new images at the top and save their hashes.
   async function uploadImages(files: FileList | null) {
     if (!files || files.length === 0) return;
 
@@ -272,7 +271,6 @@ export default function AdminPage() {
         const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, "-");
         const path = `${country}/${crypto.randomUUID()}-${safeName}`;
 
-        // Calculate hash before uploading.
         const fileHash = await getFileHash(file);
 
         const { error: uploadError } = await supabase.storage
@@ -363,6 +361,66 @@ export default function AdminPage() {
 
     setMessage("Image deleted successfully.");
     await loadImages();
+  }
+
+  async function deleteDuplicateImages(group: DuplicateGroup) {
+    const duplicateImages = group.duplicates;
+
+    if (duplicateImages.length === 0) return;
+
+    const confirmed = window.confirm(
+      `Are you sure you want to delete ${duplicateImages.length} duplicate pictures? One original copy will be kept.`
+    );
+
+    if (!confirmed) return;
+
+    setDeletingDuplicates(group.hash);
+    setError("");
+    setMessage("");
+
+    try {
+      const ids = duplicateImages.map((image) => image.id);
+      const paths = duplicateImages.map((image) => image.storage_path);
+
+      // Remove duplicate database records first.
+      const { error: databaseError } = await supabase
+        .from("products")
+        .delete()
+        .in("id", ids);
+
+      if (databaseError) {
+        throw new Error(`Database error: ${databaseError.message}`);
+      }
+
+      // Remove duplicate files from Supabase Storage.
+      const { error: storageError } = await supabase.storage
+        .from("product-images")
+        .remove(paths);
+
+      setDuplicateGroups((previous) =>
+        previous.filter((item) => item.hash !== group.hash)
+      );
+
+      await loadImages();
+
+      if (storageError) {
+        setError(
+          `Duplicate records deleted, but some storage files could not be removed: ${storageError.message}`
+        );
+      } else {
+        setMessage(
+          `${duplicateImages.length} duplicate picture(s) deleted successfully. One original copy was kept.`
+        );
+      }
+    } catch (deleteException) {
+      setError(
+        deleteException instanceof Error
+          ? deleteException.message
+          : "Could not delete duplicate pictures."
+      );
+    } finally {
+      setDeletingDuplicates(null);
+    }
   }
 
   async function moveImage(index: number, direction: number) {
@@ -552,13 +610,13 @@ export default function AdminPage() {
               </h3>
               <p className="mt-2 text-sm text-gray-400">
                 Find identical image files in {selectedCountry}, even when their filenames are different.
-                This check does not block or delete uploads.
+                This check does not automatically delete uploads.
               </p>
             </div>
 
             <button
               onClick={checkDuplicateImages}
-              disabled={checkingDuplicates || images.length === 0}
+              disabled={checkingDuplicates || deletingDuplicates !== null || images.length === 0}
               className="shrink-0 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 px-6 py-3 text-sm font-bold text-white shadow-lg shadow-orange-500/20 transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {checkingDuplicates ? "Checking pictures..." : "🔎 Check Duplicates"}
@@ -578,10 +636,15 @@ export default function AdminPage() {
                   ? `${duplicateGroups.length} duplicate image group(s) found`
                   : "No exact duplicate images found"}
               </p>
+
               {duplicateGroups.length > 0 && (
                 <p className="mt-1 text-xs text-gray-400">
-                  Total repeated uploads across these groups:{" "}
-                  {duplicateGroups.reduce((total, group) => total + group.count, 0)}
+                  Total extra copies:
+                  {" "}
+                  {duplicateGroups.reduce(
+                    (total, group) => total + group.duplicates.length,
+                    0
+                  )}
                 </p>
               )}
             </div>
@@ -596,17 +659,33 @@ export default function AdminPage() {
                 >
                   <img
                     src={group.image.image_url}
-                    alt="Repeated product image"
+                    alt="Original product image"
                     className="h-48 w-full bg-white object-contain"
                     loading="lazy"
                   />
+
                   <div className="p-4">
                     <p className="text-sm font-bold text-gray-200">
                       Same picture uploaded {group.count} times
                     </p>
-                    <p className="mt-1 text-xs text-gray-500">
-                      Exact file-content match · {selectedCountry}
+
+                    <p className="mt-2 text-xs text-green-400">
+                      ✓ 1 original copy will be kept
                     </p>
+
+                    <p className="mt-1 text-xs text-red-300">
+                      {group.duplicates.length} duplicate copies can be deleted.
+                    </p>
+
+                    <button
+                      onClick={() => deleteDuplicateImages(group)}
+                      disabled={deletingDuplicates !== null}
+                      className="mt-4 w-full rounded-xl border border-red-400/20 bg-red-500/15 px-4 py-3 text-sm font-bold text-red-300 transition hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {deletingDuplicates === group.hash
+                        ? "Deleting..."
+                        : `Delete ${group.duplicates.length} Duplicates`}
+                    </button>
                   </div>
                 </div>
               ))}
