@@ -75,6 +75,7 @@ export default function AdminPage() {
     setImages((data || []) as ProductImage[]);
   }
 
+  // NEW FEATURE: Upload new images at the top
   async function uploadImages(files: FileList | null) {
     if (!files || files.length === 0) return;
 
@@ -91,50 +92,86 @@ export default function AdminPage() {
     setMessage("");
     setError("");
 
-    let successCount = 0;
-
-    for (const file of selected) {
-      const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, "-");
-      const path = `${country}/${crypto.randomUUID()}-${safeName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from("product-images")
-        .upload(path, file);
-
-      if (uploadError) {
-        setError(`Upload failed: ${uploadError.message}`);
-        continue;
-      }
-
-      const { data: publicData } = supabase.storage
-        .from("product-images")
-        .getPublicUrl(path);
-
-      const { error: insertError } = await supabase
+    try {
+      // Get the current first image's sort order
+      const { data: firstImage, error: orderError } = await supabase
         .from("products")
-        .insert({
-          country,
-          image_url: publicData.publicUrl,
-          storage_path: path,
-          sort_order: images.length + successCount,
-        });
+        .select("sort_order")
+        .eq("country", country)
+        .order("sort_order", { ascending: true })
+        .limit(1)
+        .maybeSingle();
 
-      if (insertError) {
-        await supabase.storage.from("product-images").remove([path]);
-        setError(`Database error: ${insertError.message}`);
-        continue;
+      if (orderError) {
+        setError(`Order check failed: ${orderError.message}`);
+        return;
       }
 
-      successCount++;
+      // Assign smaller sort orders to new images
+      const startingSortOrder =
+        (firstImage?.sort_order ?? 0) - selected.length;
+
+      let successCount = 0;
+      const uploadErrors: string[] = [];
+
+      for (const file of selected) {
+        const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, "-");
+        const path = `${country}/${crypto.randomUUID()}-${safeName}`;
+
+        const { error: uploadError } = await supabase.storage
+          .from("product-images")
+          .upload(path, file);
+
+        if (uploadError) {
+          uploadErrors.push(`Upload failed: ${uploadError.message}`);
+          continue;
+        }
+
+        const { data: publicData } = supabase.storage
+          .from("product-images")
+          .getPublicUrl(path);
+
+        const { error: insertError } = await supabase
+          .from("products")
+          .insert({
+            country,
+            image_url: publicData.publicUrl,
+            storage_path: path,
+            sort_order: startingSortOrder + successCount,
+          });
+
+        if (insertError) {
+          await supabase.storage
+            .from("product-images")
+            .remove([path]);
+
+          uploadErrors.push(`Database error: ${insertError.message}`);
+          continue;
+        }
+
+        successCount++;
+      }
+
+      await loadImages();
+
+      if (successCount > 0) {
+        setMessage(
+          `${successCount} new image(s) uploaded at the top successfully.`
+        );
+      }
+
+      if (uploadErrors.length > 0) {
+        setError(uploadErrors.join(" | "));
+      }
+    } catch (uploadException) {
+      setError(
+        uploadException instanceof Error
+          ? uploadException.message
+          : "An unexpected upload error occurred."
+      );
+    } finally {
+      setUploading(false);
     }
-
-    await loadImages();
-
-    if (successCount > 0) {
-      setMessage(`${successCount} image(s) uploaded successfully.`);
-    }
-
-    setUploading(false);
   }
 
   async function deleteImage(image: ProductImage) {
@@ -261,7 +298,6 @@ export default function AdminPage() {
       </header>
 
       <div className="relative mx-auto max-w-7xl px-4 py-8 sm:px-6 sm:py-12">
-
         {/* PAGE INTRO */}
         <section className="mb-9">
           <div className="inline-flex items-center gap-2 rounded-full border border-orange-400/20 bg-orange-500/10 px-4 py-2 text-xs font-bold uppercase tracking-[0.16em] text-orange-300">
@@ -369,7 +405,11 @@ export default function AdminPage() {
               </div>
             </div>
 
-            <label className={`cursor-pointer rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 px-7 py-4 text-center text-sm font-bold text-white shadow-lg shadow-orange-500/20 transition hover:-translate-y-1 hover:shadow-orange-500/40 ${uploading ? "pointer-events-none opacity-60" : ""}`}>
+            <label
+              className={`cursor-pointer rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 px-7 py-4 text-center text-sm font-bold text-white shadow-lg shadow-orange-500/20 transition hover:-translate-y-1 hover:shadow-orange-500/40 ${
+                uploading ? "pointer-events-none opacity-60" : ""
+              }`}
+            >
               {uploading ? "Uploading..." : "+ Choose Images"}
               <input
                 type="file"
